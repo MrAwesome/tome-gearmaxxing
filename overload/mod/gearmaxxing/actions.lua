@@ -8,9 +8,17 @@
 --   Actions.revert(actor, opts)           -> true | nil, error
 --   Actions.maximize(actor, metric_id, opts) -> true, info | nil, error
 --   Actions.set_metric(actor, metric_id, opts) -> boolean
+--   Actions.loadouts(actor)                -> sorted { {name, count}, ... }
+--   Actions.save_loadout(actor, name, opts) -> true, info | nil, error
+--   Actions.apply_loadout(actor, name, opts) -> true, info | nil, error
+--   Actions.rename_loadout(actor, old_name, new_name, opts) -> true, info | nil, error
+--   Actions.delete_loadout(actor, name, opts) -> true | nil, error
+--   Actions.normalize_loadout_name(name)   -> clean_name | nil, error
 --
--- `opts.log` overrides game.logPlayer.  Revert and Maximize reuse the P3 swap
--- engine; this module never moves items itself and never re-enables sustains.
+-- `opts.log` overrides game.logPlayer.  Revert, Maximize, and saved-loadout
+-- Apply reuse the P3 swap engine; this module never moves items itself and
+-- never re-enables sustains.  Saved loadouts live directly in
+-- `actor.gearmaxxing.loadouts[name]` using the same snapshot shape as Revert.
 
 local Loadout = require "mod.gearmaxxing.loadout"
 local Metric = require "mod.gearmaxxing.metric"
@@ -19,6 +27,7 @@ local Swap = require "mod.gearmaxxing.swap"
 local Actions = {}
 
 local DEFAULT_METRIC = Metric.DEFAULT_ID or "stat:str"
+local MAX_LOADOUT_NAME_LENGTH = 40
 
 local function get_game()
 	return rawget(_G, "game")
@@ -47,6 +56,18 @@ local function count_items(target)
 		end
 	end
 	return count
+end
+
+-- Trim outer whitespace and reject empty, overlong, or control-character
+-- names.  Saved loadout names are Lua table keys, so no further escaping is
+-- needed; UI text is formatted separately.
+function Actions.normalize_loadout_name(name)
+	if type(name) ~= "string" then return nil, "invalid name" end
+	local clean = name:match("^%s*(.-)%s*$")
+	if clean == "" then return nil, "empty name" end
+	if #clean > MAX_LOADOUT_NAME_LENGTH then return nil, "name too long" end
+	if clean:find("[%c]") then return nil, "invalid name" end
+	return clean
 end
 
 -- Sum of the additive metric contribution from currently worn gear.  This is
@@ -244,6 +265,155 @@ function Actions.maximize(actor, metric_id, opts)
 	end
 	log(result .. ".")
 	return true, info
+end
+
+--- Sorted summary of saved named loadouts.  Entries are plain metadata; the
+-- underlying snapshots stay in `state.loadouts[name]`.
+function Actions.loadouts(actor)
+	local state = Actions.state(actor)
+	local list = {}
+	for name, snapshot in pairs(state and state.loadouts or {}) do
+		if type(name) == "string" and type(snapshot) == "table" then
+			list[#list + 1] = { name = name, count = count_items(snapshot) }
+		end
+	end
+	table.sort(list, function(a, b) return a.name < b.name end)
+	return list
+end
+
+--- Save the current worn + QS loadout under a name.  Overwrites an existing
+-- loadout of the same name (the dialog asks for confirmation first).
+function Actions.save_loadout(actor, name, opts)
+	opts = opts or {}
+	local log = make_log(actor, opts)
+	if not actor then
+		log("Gearmaxxing: there is no character to save a loadout for.")
+		return nil, "no actor"
+	end
+
+	local clean, name_err = Actions.normalize_loadout_name(name)
+	if not clean then
+		log(("Gearmaxxing: invalid loadout name (%s)."):format(tostring(name_err)))
+		return nil, name_err
+	end
+
+	local state = Actions.state(actor)
+	local overwritten = state.loadouts[clean] ~= nil
+	local snapshot = Loadout.snapshot(actor)
+	state.loadouts[clean] = snapshot
+
+	local count = count_items(snapshot)
+	log(("Gearmaxxing: %s loadout '%s' (%d item%s)."):format(
+		overwritten and "overwrote" or "saved", clean,
+		count, count == 1 and "" or "s"))
+	return true, { name = clean, count = count, overwritten = overwritten }
+end
+
+--- Apply a saved named loadout through the swap engine.  Stale objects are
+-- dropped with a log line first; strict mode rolls back on placement failure.
+function Actions.apply_loadout(actor, name, opts)
+	opts = opts or {}
+	local log = make_log(actor, opts)
+	if not actor then
+		log("Gearmaxxing: there is no character to apply a loadout to.")
+		return nil, "no actor"
+	end
+
+	local clean, name_err = Actions.normalize_loadout_name(name)
+	if not clean then
+		log(("Gearmaxxing: invalid loadout name (%s)."):format(tostring(name_err)))
+		return nil, name_err
+	end
+
+	local state = Actions.state(actor)
+	local saved = state.loadouts[clean]
+	if type(saved) ~= "table" then
+		log(("Gearmaxxing: no saved loadout named '%s'."):format(clean))
+		return nil, "unknown loadout"
+	end
+
+	local target = copy_target(saved)
+	Loadout.validate(target, actor, { log = log })
+
+	local count = count_items(target)
+	local ok, err = Swap.swap(actor, target, {
+		strict = true,
+		metric_id = state.metric,
+		log = log,
+	})
+	if not ok then
+		log(("Gearmaxxing: applying loadout '%s' failed (%s)."):format(
+			clean, tostring(err)))
+		return nil, err
+	end
+
+	log(("Gearmaxxing: applied loadout '%s' (%d item%s restored)."):format(
+		clean, count, count == 1 and "" or "s"))
+	return true, { name = clean, restored = count }
+end
+
+--- Rename a saved loadout without touching the current gear or item refs.
+function Actions.rename_loadout(actor, old_name, new_name, opts)
+	opts = opts or {}
+	local log = make_log(actor, opts)
+	if not actor then
+		log("Gearmaxxing: there is no character to rename a loadout for.")
+		return nil, "no actor"
+	end
+
+	local old_clean, old_err = Actions.normalize_loadout_name(old_name)
+	if not old_clean then
+		log(("Gearmaxxing: invalid loadout name (%s)."):format(tostring(old_err)))
+		return nil, old_err
+	end
+	local new_clean, new_err = Actions.normalize_loadout_name(new_name)
+	if not new_clean then
+		log(("Gearmaxxing: invalid loadout name (%s)."):format(tostring(new_err)))
+		return nil, new_err
+	end
+
+	local state = Actions.state(actor)
+	if type(state.loadouts[old_clean]) ~= "table" then
+		log(("Gearmaxxing: no saved loadout named '%s'."):format(old_clean))
+		return nil, "unknown loadout"
+	end
+	if old_clean == new_clean then
+		return true, { name = new_clean, old_name = old_clean, unchanged = true }
+	end
+	if state.loadouts[new_clean] ~= nil then
+		log(("Gearmaxxing: loadout '%s' already exists."):format(new_clean))
+		return nil, "name exists"
+	end
+
+	state.loadouts[new_clean] = state.loadouts[old_clean]
+	state.loadouts[old_clean] = nil
+	log(("Gearmaxxing: renamed loadout '%s' to '%s'."):format(old_clean, new_clean))
+	return true, { name = new_clean, old_name = old_clean }
+end
+
+--- Delete a saved loadout entry.  Carried gear is untouched.
+function Actions.delete_loadout(actor, name, opts)
+	opts = opts or {}
+	local log = make_log(actor, opts)
+	if not actor then
+		log("Gearmaxxing: there is no character to delete a loadout for.")
+		return nil, "no actor"
+	end
+
+	local clean, name_err = Actions.normalize_loadout_name(name)
+	if not clean then
+		log(("Gearmaxxing: invalid loadout name (%s)."):format(tostring(name_err)))
+		return nil, name_err
+	end
+
+	local state = Actions.state(actor)
+	if type(state.loadouts[clean]) ~= "table" then
+		log(("Gearmaxxing: no saved loadout named '%s'."):format(clean))
+		return nil, "unknown loadout"
+	end
+	state.loadouts[clean] = nil
+	log(("Gearmaxxing: deleted loadout '%s'."):format(clean))
+	return true
 end
 
 --- Validate and persist the selected metric.  Returns true/false for the UI.

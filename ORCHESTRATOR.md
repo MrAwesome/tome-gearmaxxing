@@ -1,8 +1,8 @@
 # Gearmaxxing — Build Brief for an Orchestrator Agent
 
-Status: core implemented (P0–P6) and basically verified in-game (Snapshot →
-Maximize → Revert, including equip-requirement ordering). Saved-loadout UI (P7)
-pending. Design decisions from chat are folded in.
+Status: implemented (P0–P7); core flow basically verified in-game (Snapshot →
+Maximize → Revert, including equip-requirement ordering). Design decisions from
+chat are folded in.
 Target addon dir: `~/code/addon-testing/tome-gearmaxxing/` (this directory).
 Primary target: **ToME 1.7.6**.
 
@@ -63,10 +63,10 @@ short in-game test instructions. Suggested phases:
 | P6 | Review pass: edge cases §6, fairness §7, static/headless checks §8 | after P4/P5 |
 | P7 | Saved-loadout UI (wanted soon; can follow P6, not before core is stable) | after P6 |
 
-Implementation status: P0–P6 complete. Basic in-game verification done (simple
+Implementation status: P0–P7 complete. Basic in-game verification done (simple
 Snapshot/Maximize/Revert and gear with requirements); the full §8 checklist is
-not yet done. P7 remains. `actions.lua` was added as the UI-agnostic
-Snapshot/Maximize/Revert layer; it is not a second swap engine.
+not yet done. `actions.lua` is the UI-agnostic Snapshot/Maximize/Revert and
+saved-loadout layer; it is not a second swap engine.
 
 Keep P2 and P3 in separate files with a narrow interface so two agents can work without
 touching the same file. Nobody edits `init.lua` except the P1 owner; later phases request
@@ -521,15 +521,18 @@ instead); see §9.
 ### 5.5 Saved loadouts
 
 Store named snapshots in `player.gearmaxxing.loadouts[name]` using the same
-`(inven_id, index) → obj` shape (worn + QS). UI plan:
+`(inven_id, index) → obj` shape (worn + QS). Implemented in P7 via
+`Actions.save_loadout`, `Actions.apply_loadout`, `Actions.rename_loadout`,
+`Actions.delete_loadout`, and `Actions.loadouts`. Dialog UI:
 
-- list saved loadouts, with Save Current / Apply / Rename / Delete;
-- Apply is exactly `swap(loadouts[name])` with the same validation/rollback;
-- a saved loadout can include empty slots (meaning "empty that slot on apply");
-- missing items are dropped with a log line, same as Revert.
-
-No extra core logic is required. This is wanted soon, but after the core Snapshot/
-Maximize/Revert flow is stable (P7), not before P1–P6.
+- dropdown listing saved loadouts with item counts, plus a name textbox;
+- Save Current / Apply / Rename / Delete buttons, with second-click confirmation
+  for overwrite and delete;
+- Apply is exactly `swap(loadouts[name])` with the same validation/rollback and
+  does not overwrite the temporary Snapshot;
+- a saved loadout with empty slots means those slots are emptied on apply;
+- missing items are dropped with a log line, same as Revert;
+- names are trimmed, non-empty, max 40 chars, no control characters.
 
 ### 5.6 Future: generic metrics
 
@@ -729,8 +732,8 @@ print("energy after", p.energy.value)
    spellpower, physical power, combat damage, accuracy, saves, etc. can be added later
    without changing the swap engine. Do not implement them now.
 7. **Keybind**: `Ctrl+Shift+G`, encoded as `'sym:_g:true:true:false:false'`.
-8. **Saved loadouts**: data model now; UI wanted soon, after P6 (P7), not before core is
-   stable. Apply uses the same swap engine.
+8. **Saved loadouts**: stored as named snapshots; UI implemented in P7. Apply uses the
+   same swap engine.
 
 ## 10. Non-goals
 
@@ -738,5 +741,5 @@ print("energy after", p.energy.value)
 - No respec of stat points, no talent point handling.
 - No changes to requirement rules (e.g. making gear usable without reqs).
 - No gear-score optimization for damage/resists in v1; stat metric only.
-- No saved-loadout UI before the core Snapshot/Maximize/Revert flow is stable; UI is P7.
+- No saved-loadout UI beyond the implemented P7 dialog (list/save/apply/rename/delete).
 - No default trial-wear measurement in v1; 1.7.6 conditional map plus static fields.

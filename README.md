@@ -3,10 +3,9 @@
 A ToME 1.7.6 addon for temporarily maximizing one stat with carried gear, then
 reverting to the exact previous loadout.
 
-Current status: **core implemented (P0–P6)**. Snapshot, Maximize (one stat),
-Revert, and the metric dialog work. Basic in-game verification passed for
-Snapshot → Maximize → Revert, including gear with equip requirements. Saved
-named loadouts (P7) are not implemented yet.
+Current status: **implemented (P0–P7)**. Snapshot, Maximize (one stat), Revert,
+the metric dialog, and saved named loadouts work. Basic in-game verification
+passed for Snapshot → Maximize → Revert, including gear with equip requirements.
 
 ## Files
 
@@ -25,8 +24,9 @@ named loadouts (P7) are not implemented yet.
 ## Keybind
 
 `Ctrl+Shift+G` (`sym:_g:true:true:false:false`) opens the Gearmaxxing dialog.
-The dialog provides Snapshot, Maximize, Revert, and Close; only one dialog
-instance is kept open at a time.
+The dialog provides Snapshot, Maximize, Revert, Close, and saved named loadouts:
+type a name and Save Current, pick one from the dropdown, then Apply, Rename, or
+Delete. Only one dialog instance is kept open at a time.
 
 ## Local testing
 

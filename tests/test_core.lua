@@ -208,4 +208,98 @@ do
 	assert(saw_drop, "missing item drop is logged")
 end
 
+-- 3) Saved loadouts: save, apply, rename, delete, and snapshot isolation.
+do
+	local a = build_actor()
+	local logs = {}
+	local opts = { log = function(msg) logs[#logs + 1] = msg end }
+
+	assert(Actions.snapshot(a, opts), "snapshot succeeds")
+	assert(Actions.maximize(a, "stat:str", opts), "maximize succeeds")
+	assert_eq(a:wornName(HEAD), "spare", "maximized head equipped")
+
+	local saved, info = Actions.save_loadout(a, "  max strength  ", opts)
+	assert(saved, "save loadout succeeds")
+	assert_eq(info.name, "max strength", "loadout name is trimmed")
+	assert_eq(info.count, 6, "saved loadout stores worn + QS items")
+
+	-- Revert returns to helm, then applying the saved loadout returns to spare.
+	assert(Actions.revert(a, opts), "revert to snapshot succeeds")
+	assert_eq(a:wornName(HEAD), "helm", "snapshot revert restores helm")
+	assert(Actions.apply_loadout(a, "max strength", opts), "apply saved loadout succeeds")
+	assert_eq(a:wornName(HEAD), "spare", "applied loadout equips spare")
+
+	-- Applying a saved loadout must not overwrite the temporary snapshot.
+	assert(Actions.revert(a, opts), "revert after apply succeeds")
+	assert_eq(a:wornName(HEAD), "helm", "temporary snapshot still intact after apply")
+
+	local list = Actions.loadouts(a)
+	assert_eq(#list, 1, "one saved loadout listed")
+	assert_eq(list[1].name, "max strength", "listed loadout name")
+	assert_eq(list[1].count, 6, "listed loadout item count")
+
+	assert(Actions.rename_loadout(a, "max strength", "max str", opts), "rename succeeds")
+	list = Actions.loadouts(a)
+	assert_eq(list[1].name, "max str", "renamed loadout listed")
+	assert(not Actions.rename_loadout(a, "max str", "  ", opts), "empty rename rejected")
+	assert(Actions.save_loadout(a, "other", opts), "second loadout saved")
+	assert(not Actions.rename_loadout(a, "other", "max str", opts), "rename collision rejected")
+	assert(Actions.delete_loadout(a, "max str", opts), "delete succeeds")
+	list = Actions.loadouts(a)
+	assert_eq(#list, 1, "deleted loadout removed")
+	assert_eq(list[1].name, "other", "remaining loadout kept")
+	assert(not Actions.apply_loadout(a, "max str", opts), "applying deleted loadout fails")
+end
+
+-- 4) Saved loadout with a missing item drops it and still applies the rest.
+do
+	local a = build_actor()
+	local logs = {}
+	local opts = { log = function(msg) logs[#logs + 1] = msg end }
+
+	assert(Actions.save_loadout(a, "base", opts), "save loadout succeeds")
+	-- Change current gear, then remove the saved helm item before applying.
+	assert(Actions.snapshot(a, opts), "snapshot succeeds")
+	assert(Actions.maximize(a, "stat:str", opts), "maximize succeeds")
+	a.inven[INVEN_INVEN][1] = nil -- helm displaced to main inventory is sold
+	logs = {}
+	assert(Actions.apply_loadout(a, "base", opts), "apply continues with missing item")
+	assert_eq(a:wornName(HEAD), nil, "missing saved helm not restored")
+	assert_eq(a:wornName(MAINHAND), "sword", "other saved items restored")
+	local saw_drop = false
+	for _, line in ipairs(logs) do
+		if line:find("dropped", 1, true) then saw_drop = true end
+	end
+	assert(saw_drop, "missing saved item drop is logged")
+end
+
+-- 5) Empty saved loadout clears worn/QS slots on apply.
+do
+	local a = Actor.new()
+	local opts = { log = function() return end }
+	assert(Actions.save_loadout(a, "empty", opts), "save empty loadout succeeds")
+	a.inven[MAINHAND][1] = item("sword", "MAINHAND", 15, { type = "weapon" })
+	a.inven[OFFHAND][1] = item("shield", "OFFHAND", 5, { type = "armor" })
+	a.inven[BODY][1] = item("body", "BODY", 20)
+	a.inven[HEAD][1] = item("helm", "HEAD", 10)
+	a.inven[QS_MAINHAND][1] = item("qs_sword", "MAINHAND", 5, { type = "weapon" })
+
+	assert(Actions.apply_loadout(a, "empty", opts), "apply empty loadout succeeds")
+	for id, inv in pairs(a.inven) do
+		if inv.worn or tostring(inv.name):sub(1, 3) == "QS_" then
+			assert_eq(#inv, 0, "empty loadout clears " .. tostring(inv.name))
+		end
+	end
+	assert_eq(#a.inven[INVEN_INVEN], 5, "all displaced items stay in main inventory")
+end
+
+-- 6) Name validation.
+do
+	assert(Actions.normalize_loadout_name("  abc  ") == "abc", "trims names")
+	assert(Actions.normalize_loadout_name("") == nil, "rejects empty names")
+	assert(Actions.normalize_loadout_name("   ") == nil, "rejects whitespace-only names")
+	assert(Actions.normalize_loadout_name(string.rep("x", 41)) == nil, "rejects overlong names")
+	assert(Actions.normalize_loadout_name("bad\nname") == nil, "rejects control characters")
+end
+
 print("test_core: all checks passed")
