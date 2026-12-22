@@ -141,6 +141,52 @@ function Loadout.snapshot(actor)
 	return snapshot
 end
 
+local function fingerprint_object(o)
+	if type(o) ~= "table" then return "" end
+	if o.uid ~= nil then return "u:" .. tostring(o.uid) end
+	-- Fallback for test/mock objects without engine uid.  Table addresses are
+	-- stable within a session; across save/load missing uid simply makes the
+	-- active-result check fail safely (treated as a manual outfit change).
+	return "i:" .. tostring(Special.identity(o)) .. ":" .. tostring(o)
+end
+
+local function fingerprint_parts(parts, weapon_set)
+	table.sort(parts)
+	parts[#parts + 1] = "ws=" .. (weapon_set and "1" or "0")
+	return table.concat(parts, "|")
+end
+
+--- Exact equipped + QS storage fingerprint for detecting whether the player
+-- has manually changed the outfit since a stat button was pressed.
+function Loadout.fingerprint(actor)
+	local parts = {}
+	for _, slot in ipairs(Loadout.slots(actor)) do
+		if slot.object then
+			parts[#parts + 1] = ("%d:%d=%s"):format(
+				slot.inven_id, slot.index, fingerprint_object(slot.object))
+		end
+	end
+	return fingerprint_parts(parts, actor and actor.off_weapon_slots)
+end
+
+--- Fingerprint of a snapshot map using the same encoding as
+-- `Loadout.fingerprint(actor)`.  Used to avoid pushing duplicate outfits onto
+-- the snapshot stack after Revert/history restore.
+function Loadout.fingerprint_snapshot(snapshot)
+	local parts = {}
+	for inven_id, slots in pairs(snapshot or {}) do
+		if type(inven_id) == "number" and type(slots) == "table" then
+			for index, object in pairs(slots) do
+				if type(object) == "table" then
+					parts[#parts + 1] = ("%d:%s=%s"):format(
+						inven_id, tostring(index), fingerprint_object(object))
+				end
+			end
+		end
+	end
+	return fingerprint_parts(parts, snapshot and snapshot.weapon_set)
+end
+
 local function present_in_inventory(actor, object)
 	if not actor then return true end
 	if actor.searchAllInventories then

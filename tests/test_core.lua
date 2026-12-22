@@ -29,7 +29,7 @@ local function item(name, slot, str, extra)
 		type = extra and extra.type or "armor",
 		subtype = extra and extra.subtype,
 		material_level = 1,
-		wielder = { inc_stats = { [1] = str or 0 } },
+		wielder = { inc_stats = (extra and extra.inc_stats) or { [1] = str or 0 } },
 		stackable = function() return false end,
 		getNumber = function() return 1 end,
 		check = function() return false end,
@@ -81,7 +81,18 @@ function Actor:getInven(id)
 	if type(id) == "string" then return self.inven[self["INVEN_" .. id]] end
 	return id
 end
-function Actor:getStat(id) return (self.stats[id] or 10) + (self.inc_stats[id] or 0) end
+function Actor:getStat(id)
+	local total = (self.stats[id] or 10) + (self.inc_stats[id] or 0)
+	for _, inv in pairs(self.inven) do
+		if inv.worn then
+			for _, o in ipairs(inv) do
+				local inc = o.wielder and o.wielder.inc_stats
+				if inc then total = total + (inc[id] or 0) end
+			end
+		end
+	end
+	return total
+end
 function Actor:attr() return nil end
 function Actor:addTemporaryValue() return 0 end
 function Actor:removeTemporaryValue() end
@@ -300,6 +311,90 @@ do
 	assert(Actions.normalize_loadout_name("   ") == nil, "rejects whitespace-only names")
 	assert(Actions.normalize_loadout_name(string.rep("x", 41)) == nil, "rejects overlong names")
 	assert(Actions.normalize_loadout_name("bad\nname") == nil, "rejects control characters")
+end
+
+-- 7) Stat estimates show current and post-swap totals.
+do
+	local a = build_actor()
+	local est = Actions.stat_estimates(a, { "stat:str", "stat:dex" })
+	assert_eq(est["stat:str"].current, 68, "current STR includes worn gear")
+	assert_eq(est["stat:str"].estimated, 88, "estimated STR uses best carried loadout")
+	assert_eq(est["stat:dex"].current, 10, "current DEX with no DEX gear")
+	assert_eq(est["stat:dex"].estimated, 10, "estimated DEX with no DEX gear")
+end
+
+-- 8) One-click stats auto-snapshot manual outfits only and track active result.
+do
+	local a = build_actor()
+	local dexring = item("dexring", "FINGER", 0, { inc_stats = { [2] = 50 } })
+	table.insert(a.inven[INVEN_INVEN], dexring)
+	local logs = {}
+	local opts = { log = function(msg) logs[#logs + 1] = msg end }
+
+	local ok, info = Actions.select_stat(a, "stat:str", opts)
+	assert(ok, "select STR succeeds")
+	assert(info.snapshot_pushed, "first stat click snapshots current outfit")
+	assert_eq(a:wornName(HEAD), "spare", "STR maximize equips spare")
+	assert_eq(#Actions.history(a), 1, "one snapshot after first click")
+
+	-- Switching stat while on a generated outfit must reuse the same baseline.
+	ok, info = Actions.select_stat(a, "stat:dex", opts)
+	assert(ok, "select DEX succeeds")
+	assert(not info.snapshot_pushed, "stat switch does not push generated outfit")
+	assert_eq(#Actions.history(a), 1, "still one snapshot after stat switch")
+	assert_eq(a.inven[RING][1] and a.inven[RING][1].name, "dexring",
+		"DEX maximize equips dex ring")
+	assert_eq(a.gearmaxxing.active_metric, "stat:dex", "active metric updated")
+
+	-- Manual gear edit then click CON: new manual outfit goes onto stack.
+	local old_head = a.inven[HEAD][1]
+	local manual_helm = item("manual_helm", "HEAD", 12)
+	a.inven[HEAD][1] = manual_helm
+	if old_head then table.insert(a.inven[INVEN_INVEN], old_head) end
+	ok, info = Actions.select_stat(a, "stat:con", opts)
+	assert(ok, "select CON succeeds")
+	assert(info.snapshot_pushed, "manual edit causes new snapshot")
+	local hist = Actions.history(a)
+	assert_eq(#hist, 2, "two snapshots after manual edit")
+	assert(hist[1].latest and not hist[2].latest, "history marks latest entry")
+
+	-- Revert latest restores manual outfit and clears active stat tracking.
+	assert(Actions.revert(a, opts), "revert latest succeeds")
+	assert_eq(a.gearmaxxing.active_fingerprint, nil, "revert clears active fingerprint")
+	assert_eq(#Actions.history(a), 2, "revert keeps stack entries")
+	-- Clicking a stat while matching the top snapshot reuses it (no duplicate).
+	ok, info = Actions.select_stat(a, "stat:str", opts)
+	assert(ok, "select STR after revert succeeds")
+	assert(not info.snapshot_pushed, "matching top snapshot is reused")
+	assert_eq(#Actions.history(a), 2, "revert then stat does not duplicate snapshot")
+
+	-- Restoring the older snapshot moves it to top and keeps history intact.
+	assert(Actions.restore_snapshot(a, 2, opts), "restore older snapshot succeeds")
+	assert_eq(a:wornName(HEAD), "helm", "older snapshot restores original helm")
+	assert_eq(a.inven[QS_MAINHAND][1] and a.inven[QS_MAINHAND][1].name, "qs_sword",
+		"older snapshot restores QS item")
+	hist = Actions.history(a)
+	assert_eq(#hist, 2, "older restore keeps stack length")
+	assert(hist[1].latest, "restored older snapshot becomes latest")
+	ok, info = Actions.select_stat(a, "stat:dex", opts)
+	assert(ok, "select DEX after older restore succeeds")
+	assert(not info.snapshot_pushed, "restored snapshot fingerprint matches top")
+	assert_eq(#Actions.history(a), 2, "older restore then stat does not duplicate")
+end
+
+-- 9) Automatic snapshot stack is capped at 3 manual outfits.
+do
+	local a = build_actor()
+	local opts = { log = function() return end }
+	assert(Actions.select_stat(a, "stat:str", opts), "initial stat click succeeds")
+	for i = 2, 5 do
+		local old_head = a.inven[HEAD][1]
+		a.inven[HEAD][1] = item("manual" .. i, "HEAD", 10 + i)
+		if old_head then table.insert(a.inven[INVEN_INVEN], old_head) end
+		assert(Actions.select_stat(a, i % 2 == 0 and "stat:con" or "stat:wil", opts),
+			"manual outfit stat click succeeds")
+		assert_eq(#Actions.history(a), math.min(i, 3), "stack capped at 3")
+	end
 end
 
 print("test_core: all checks passed")

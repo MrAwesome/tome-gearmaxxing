@@ -1,7 +1,7 @@
 -- Gearmaxxing -- dialog.
--- Metric selector, Snapshot/Maximize/Revert, saved named loadouts, and a
--- status zone.  All game work goes through mod.gearmaxxing.actions; this file
--- only does UI.
+-- Six one-click stat buttons with estimated totals, a 3-outfit snapshot stack
+-- (Revert / Latest / Older / Oldest), saved named loadouts, and a status line.
+-- All game work goes through mod.gearmaxxing.actions; this file only does UI.
 
 require "engine.class"
 local Dialog = require "engine.ui.Dialog"
@@ -14,6 +14,7 @@ local Actions = require "mod.gearmaxxing.actions"
 local Metric = require "mod.gearmaxxing.metric"
 
 local SAVED_VISIBLE = 6
+local HISTORY_LABELS = { "Latest", "Older", "Oldest" }
 
 -- ---------------------------------------------------------------------------
 -- Pure helpers (no game state).  Exposed on _M.helpers for headless tests.
@@ -28,27 +29,6 @@ local function count_snapshot_items(snapshot)
 		end
 	end
 	return count
-end
-
-local function build_metric_entries(metrics)
-	local entries = {}
-	for _, metric in ipairs(metrics or {}) do
-		if type(metric) == "table" and type(metric.id) == "string" then
-			entries[#entries + 1] = {
-				name = metric.label or metric.id,
-				id = metric.id,
-				metric = metric,
-			}
-		end
-	end
-	return entries
-end
-
-local function find_metric_index(entries, id)
-	for i, entry in ipairs(entries or {}) do
-		if entry.id == id then return i end
-	end
-	return 1
 end
 
 local function build_saved_entries(loadouts)
@@ -81,28 +61,42 @@ local function saved_signature(entries)
 	return table.concat(parts, "|")
 end
 
-local function snapshot_summary(has_snapshot, count)
-	if not has_snapshot then return "not taken" end
-	count = count or 0
-	if count == 0 then return "saved (empty)" end
-	return ("saved (%d item%s)"):format(count, count == 1 and "" or "s")
+local function format_value(value)
+	if type(value) ~= "number" then return "?" end
+	if math.abs(value - math.floor(value + 0.5)) < 1e-6 then
+		return tostring(math.floor(value + 0.5))
+	end
+	return ("%.1f"):format(value)
 end
 
-local function info_text(metric_label, has_snapshot, count)
-	return ("#GOLD##{bold}#Metric:#{normal}# %s\n#GOLD##{bold}#Snapshot:#{normal}# %s"):format(
-		metric_label or "unknown",
-		snapshot_summary(has_snapshot, count))
+local function estimate_text(info)
+	if type(info) ~= "table" then return "-" end
+	local current = info.current
+	local estimated = info.estimated
+	if type(current) == "number" and type(estimated) == "number" then
+		return ("%s -> %s"):format(format_value(current), format_value(estimated))
+	elseif type(estimated) == "number" then
+		return ("-> %s"):format(format_value(estimated))
+	elseif type(current) == "number" then
+		return ("%s -> ?"):format(format_value(current))
+	end
+	return "-"
+end
+
+local function history_label(index, entry)
+	local name = HISTORY_LABELS[index] or ("Slot " .. tostring(index))
+	if not entry then return name .. " -" end
+	return ("%s (%d)"):format(name, entry.count or 0)
 end
 
 local helpers = {
 	count_snapshot_items = count_snapshot_items,
-	build_metric_entries = build_metric_entries,
-	find_metric_index = find_metric_index,
 	build_saved_entries = build_saved_entries,
 	find_saved_index = find_saved_index,
 	saved_signature = saved_signature,
-	snapshot_summary = snapshot_summary,
-	info_text = info_text,
+	format_value = format_value,
+	estimate_text = estimate_text,
+	history_label = history_label,
 }
 
 -- ---------------------------------------------------------------------------
@@ -126,10 +120,7 @@ local function item_word(count)
 end
 
 function _M:init(game)
-	Dialog.init(self, Config.DIALOG_TITLE, 560, 440)
-
-	self.metric_entries = build_metric_entries(Metric.list())
-	self.metric_id = self.metric_entries[1] and self.metric_entries[1].id or nil
+	Dialog.init(self, Config.DIALOG_TITLE, 620, 420)
 
 	self.saved_entries = {}
 	self.saved_name = nil
@@ -137,24 +128,75 @@ function _M:init(game)
 	self.name_input = ""
 	self.pending_overwrite = nil
 	self.pending_delete = nil
+	self.history_entries = {}
 
-	self.c_info = Textzone.new{
+	self.c_help = Textzone.new{
 		width = self.iw - 20,
 		auto_height = true,
-		text = info_text(self.metric_entries[1] and self.metric_entries[1].name, false, 0),
+		text = "#GOLD##{bold}#Click a stat button to snapshot your current outfit if needed and maximize that stat.#{normal}#\nNumbers show current -> estimated total. Revert restores the latest snapshot; Older/Oldest restore earlier outfits.",
 	}
 
-	self.c_metric_label = Textzone.new{
+	self.stat_buttons = {}
+	local stat_uis = {}
+	for i, def in ipairs(Config.STAT_BUTTONS or {}) do
+		local column = (i - 1) % 3
+		local row = math.floor((i - 1) / 3)
+		local x = 10 + column * 200
+		local y = 52 + row * 36
+		local button = Button.new{
+			width = 78,
+			text = def.label,
+			fct = function() self:doStat(def.id) end,
+		}
+		local estimate = Textzone.new{
+			auto_width = true,
+			auto_height = true,
+			can_focus = false,
+			text = "-",
+		}
+		self.stat_buttons[#self.stat_buttons + 1] = {
+			id = def.id,
+			label = def.label,
+			button = button,
+			estimate = estimate,
+		}
+		stat_uis[#stat_uis + 1] = { left = x, top = y, ui = button }
+		stat_uis[#stat_uis + 1] = { left = x + 88, top = y + 5, ui = estimate }
+	end
+
+	self.c_history_label = Textzone.new{
 		auto_width = true,
 		auto_height = true,
-		text = "#GOLD##{bold}#Metric:#{normal}#",
+		text = "#GOLD##{bold}#Outfits:#{normal}#",
 	}
 
-	self.c_metric = Dropdown.new{
-		width = 240,
-		list = self.metric_entries,
-		nb_items = math.max(1, #self.metric_entries),
-		fct = function(item) self:selectMetric(item) end,
+	self.c_revert = Button.new{
+		text = "Revert",
+		fct = function() self:doRevert() end,
+	}
+
+	self.history_buttons = {}
+	local history_uis = {}
+	for i = 1, Config.STACK_SIZE or 3 do
+		local index = i
+		local button = Button.new{
+			width = 96,
+			text = history_label(i, nil),
+			fct = function() self:doRestoreHistory(index) end,
+		}
+		self.history_buttons[i] = button
+		history_uis[#history_uis + 1] = {
+			left = 205 + (i - 1) * 120,
+			top = 122,
+			ui = button,
+		}
+	end
+
+	self.c_status = Textzone.new{
+		width = self.iw - 20,
+		height = 52,
+		has_box = true,
+		text = "Pick a stat to maximize. Clicking a stat again while still in a generated outfit swaps from the same snapshot.",
 	}
 
 	self.c_saved_label = Textzone.new{
@@ -179,30 +221,6 @@ function _M:init(game)
 		on_change = function(text) self.name_input = text end,
 	}
 
-	self.c_status = Textzone.new{
-		width = self.iw - 20,
-		height = self.ih - 190 - 45,
-		has_box = true,
-		text = "Choose a metric, then Snapshot. Maximize and Revert need a snapshot. Saved loadouts can be applied any time.",
-	}
-
-	self.c_snapshot = Button.new{
-		text = "Snapshot",
-		fct = function() self:doSnapshot() end,
-	}
-	self.c_maximize = Button.new{
-		text = "Maximize",
-		fct = function() self:doMaximize() end,
-	}
-	self.c_revert = Button.new{
-		text = "Revert",
-		fct = function() self:doRevert() end,
-	}
-	self.c_close = Button.new{
-		text = "Close",
-		fct = function() self:doClose() end,
-	}
-
 	self.c_save_loadout = Button.new{
 		text = "Save Current",
 		fct = function() self:doSaveLoadout() end,
@@ -219,28 +237,29 @@ function _M:init(game)
 		text = "Delete",
 		fct = function() self:doDeleteLoadout() end,
 	}
-
-	self:loadUI{
-		{left = 10, top = 8, ui = self.c_info},
-		{left = 10, top = 52, ui = self.c_metric_label},
-		{left = 95, top = 48, ui = self.c_metric},
-		{left = 10, top = 90, ui = self.c_saved_label},
-		{left = 140, top = 86, ui = self.c_saved},
-		{left = 10, top = 122, ui = self.c_name},
-		{left = 10, top = 158, ui = self.c_save_loadout},
-		{left = 130, top = 158, ui = self.c_apply_loadout},
-		{left = 215, top = 158, ui = self.c_rename_loadout},
-		{left = 310, top = 158, ui = self.c_delete_loadout},
-		{left = 10, top = 190, ui = self.c_status},
-		{left = 10, bottom = 10, ui = self.c_snapshot},
-		{left = 120, bottom = 10, ui = self.c_maximize},
-		{left = 230, bottom = 10, ui = self.c_revert},
-		{right = 10, bottom = 10, ui = self.c_close},
+	self.c_close = Button.new{
+		text = "Close",
+		fct = function() self:doClose() end,
 	}
-	self:setupUI()
 
-	-- Dropdown builds its inner List in :positioned(), so select after setupUI.
-	self:syncMetricDropdown()
+	local ui_entries = {
+		{ left = 10, top = 8, ui = self.c_help },
+		{ left = 10, top = 128, ui = self.c_history_label },
+		{ left = 96, top = 122, ui = self.c_revert },
+	}
+	for _, entry in ipairs(stat_uis) do ui_entries[#ui_entries + 1] = entry end
+	for _, entry in ipairs(history_uis) do ui_entries[#ui_entries + 1] = entry end
+	ui_entries[#ui_entries + 1] = { left = 10, top = 162, ui = self.c_status }
+	ui_entries[#ui_entries + 1] = { left = 10, top = 226, ui = self.c_saved_label }
+	ui_entries[#ui_entries + 1] = { left = 140, top = 222, ui = self.c_saved }
+	ui_entries[#ui_entries + 1] = { left = 10, top = 252, ui = self.c_name }
+	ui_entries[#ui_entries + 1] = { left = 10, top = 286, ui = self.c_save_loadout }
+	ui_entries[#ui_entries + 1] = { left = 130, top = 286, ui = self.c_apply_loadout }
+	ui_entries[#ui_entries + 1] = { left = 215, top = 286, ui = self.c_rename_loadout }
+	ui_entries[#ui_entries + 1] = { left = 310, top = 286, ui = self.c_delete_loadout }
+	ui_entries[#ui_entries + 1] = { right = 10, bottom = 10, ui = self.c_close }
+	self:loadUI(ui_entries)
+	self:setupUI()
 
 	self.key:addBinds{
 		EXIT = function()
@@ -258,14 +277,6 @@ end
 function _M:clearPending()
 	self.pending_overwrite = nil
 	self.pending_delete = nil
-end
-
---- Keep the dropdown index aligned with the persisted metric.
-function _M:syncMetricDropdown()
-	if not self.c_metric or not self.c_metric.c_list then return end
-	if self.metric_id then
-		self.c_metric.c_list.sel = find_metric_index(self.metric_entries, self.metric_id)
-	end
 end
 
 --- Rebuild the saved-loadout dropdown from actor state, preserving selection
@@ -307,31 +318,40 @@ function _M:syncSavedDropdown()
 	end
 end
 
---- Rebuild the persistent metric/snapshot/saved-loadout summary from actor state.
+function _M:updateHistoryButtons(history)
+	for i, button in ipairs(self.history_buttons or {}) do
+		local text = history_label(i, history[i])
+		if button.text ~= text then
+			button.text = text
+			button:generate()
+		end
+	end
+end
+
+function _M:updateStatEstimates(p)
+	local ids = {}
+	for _, entry in ipairs(self.stat_buttons or {}) do ids[#ids + 1] = entry.id end
+	local estimates = p and Actions.stat_estimates(p, ids) or {}
+	local state = p and Actions.state(p) or nil
+	local active_id = state and state.active_metric
+	for _, entry in ipairs(self.stat_buttons or {}) do
+		local text = estimate_text(estimates[entry.id])
+		if active_id == entry.id then text = "* " .. text end
+		if entry.estimate.text ~= text then
+			entry.estimate.text = text
+			entry.estimate:generate()
+		end
+	end
+end
+
+--- Rebuild stat estimates, snapshot-stack buttons, and saved-loadout widgets.
 function _M:refreshState()
 	local p = current_player()
-	local state = p and Actions.state(p) or nil
-	local metric_id = state and state.metric or self.metric_id
-	local metric = metric_id and Metric.get(metric_id) or nil
-	local label
-
-	if metric then
-		self.metric_id = metric.id
-		label = metric.label or metric.id
-	elseif self.metric_entries[1] then
-		-- Unknown/stale persisted id: fall back to the first registered metric.
-		self.metric_id = self.metric_entries[1].id
-		label = self.metric_entries[1].name
-	end
-
-	local has_snapshot = p and Actions.has_snapshot(p) or false
-	local count = has_snapshot and count_snapshot_items(state.snapshot) or 0
-	self.c_info.text = info_text(label or "not selected", has_snapshot, count)
-	self.c_info:generate()
-
+	self.history_entries = p and Actions.history(p) or {}
+	self:updateHistoryButtons(self.history_entries)
+	self:updateStatEstimates(p)
 	self.saved_entries = build_saved_entries(p and Actions.loadouts(p) or {})
 	self:syncSavedDropdown()
-	self:syncMetricDropdown()
 end
 
 function _M:setStatus(text)
@@ -351,29 +371,6 @@ function _M:getNameInput()
 	return self.name_input or ""
 end
 
-function _M:selectMetric(item)
-	if not item or not item.id then return end
-
-	local p = current_player()
-	if not p then
-		self:setStatus("No living character.")
-		self:syncMetricDropdown()
-		return
-	end
-
-	local previous = self.metric_id
-	if Actions.set_metric(p, item.id) then
-		self.metric_id = item.id
-		self:refreshState()
-		self:setStatus(("Metric selected: %s."):format(item.name or item.id))
-	else
-		self.metric_id = previous
-		self:syncMetricDropdown()
-		self:refreshState()
-		self:setStatus("Could not select that metric.")
-	end
-end
-
 function _M:selectSaved(item)
 	if not item or not item.id then return end
 	if self.saved_name ~= item.id then
@@ -384,7 +381,7 @@ function _M:selectSaved(item)
 	self:setStatus(("Selected saved loadout: %s."):format(item.id))
 end
 
-function _M:doSnapshot()
+function _M:doStat(metric_id)
 	local p = current_player()
 	if not p then
 		self:setStatus("No living character.")
@@ -392,40 +389,18 @@ function _M:doSnapshot()
 	end
 
 	self:clearPending()
-	local snapshot, err = Actions.snapshot(p)
-	self:refreshState()
-	if snapshot then
-		local count = count_snapshot_items(snapshot)
-		self:setStatus(("Snapshot saved (%d item%s)."):format(
-			count, item_word(count)))
-	else
-		self:setStatus(("Snapshot failed: %s"):format(tostring(err or "unknown error")))
-	end
-end
-
-function _M:doMaximize()
-	local p = current_player()
-	if not p then
-		self:setStatus("No living character.")
-		return
-	end
-	if not Actions.has_snapshot(p) then
-		self:setStatus("Snapshot first.")
-		return
-	end
-
-	self:clearPending()
-	local ok, info = Actions.maximize(p, self.metric_id)
+	local ok, info = Actions.select_stat(p, metric_id)
 	self:refreshState()
 	if ok then
-		local metric = self.metric_id and Metric.get(self.metric_id)
-		local msg = ("Maximized %s."):format(metric and (metric.label or metric.id) or "metric")
+		local metric = Metric.get(metric_id)
+		local msg = ("Maximized %s."):format(metric and (metric.label or metric.id) or metric_id)
 		local applied = info and info.applied_score
 		if type(applied) == "number" then
-			msg = msg .. (" Gear bonus %s."):format(tostring(applied))
+			msg = msg .. (" Gear bonus %s."):format(format_value(applied))
 		else
 			msg = msg .. " Gear bonus unavailable."
 		end
+		if info and info.snapshot_pushed then msg = msg .. " Snapshot saved." end
 		self:setStatus(msg)
 	else
 		self:setStatus(("Maximize failed: %s"):format(tostring(info or "unknown error")))
@@ -439,7 +414,7 @@ function _M:doRevert()
 		return
 	end
 	if not Actions.has_snapshot(p) then
-		self:setStatus("Snapshot first.")
+		self:setStatus("Click a stat button first to take a snapshot.")
 		return
 	end
 
@@ -447,9 +422,35 @@ function _M:doRevert()
 	local ok, err = Actions.revert(p)
 	self:refreshState()
 	if ok then
-		self:setStatus("Reverted to snapshot.")
+		self:setStatus("Reverted to latest snapshot.")
 	else
 		self:setStatus(("Revert failed: %s"):format(tostring(err or "unknown error")))
+	end
+end
+
+function _M:doRestoreHistory(index)
+	local p = current_player()
+	if not p then
+		self:setStatus("No living character.")
+		return
+	end
+	local history = Actions.history(p)
+	if not history[index] then
+		self:setStatus("No snapshot in that slot.")
+		return
+	end
+
+	self:clearPending()
+	local ok, err = Actions.restore_snapshot(p, index)
+	self:refreshState()
+	if ok then
+		if index == 1 then
+			self:setStatus("Reverted to latest snapshot.")
+		else
+			self:setStatus("Restored older snapshot.")
+		end
+	else
+		self:setStatus(("Restore failed: %s"):format(tostring(err or "unknown error")))
 	end
 end
 

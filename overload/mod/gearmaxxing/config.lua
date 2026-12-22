@@ -12,4 +12,18 @@ Config.KEYBIND_NAME = "Gearmaxxing loadout swap"
 
 Config.DIALOG_TITLE = "Gearmaxxing"
 
+-- Number of automatic/manual outfits remembered in the snapshot stack.
+Config.STACK_SIZE = 3
+
+-- Six primary-stat toggle buttons shown in the dialog (LCK intentionally
+-- omitted).  Order is row-major in a 3-column grid.
+Config.STAT_BUTTONS = {
+	{ id = "stat:str", label = "STR" },
+	{ id = "stat:dex", label = "DEX" },
+	{ id = "stat:con", label = "CON" },
+	{ id = "stat:mag", label = "MAG" },
+	{ id = "stat:wil", label = "WIL" },
+	{ id = "stat:cun", label = "CUN" },
+}
+
 return Config

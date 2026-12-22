@@ -518,6 +518,19 @@ displayed Main/Off set matches. If Revert changes QS contents, it also costs the
 quick-switch action from §7. Do not re-enable sustains automatically in v1 (log a hint
 instead); see §9.
 
+### 5.4.1 One-click stat UI + snapshot stack (implemented)
+
+The dialog was replaced with six stat buttons (`STR`, `DEX`, `CON`, `MAG`,
+`WIL`, `CUN`; LCK omitted) showing `current -> estimated total`, where the
+estimate is `base stat - current gear bonus + target gear bonus` from
+`Actions.stat_estimates`. `Actions.select_stat` reuses the baseline snapshot
+when the current worn/QS loadout fingerprint (`Loadout.fingerprint`) matches the
+last generated result, or when it matches the top snapshot; otherwise it pushes
+a new manual-outfit snapshot onto a 3-entry stack (`state.history`, newest
+first). `Revert`/`Latest` restore index 1; `Older`/`Oldest` restore indices 2/3
+and move the restored entry to the top. Revert/restore clears active-result
+tracking. Saved-loadout Apply also clears it.
+
 ### 5.5 Saved loadouts
 
 Store named snapshots in `player.gearmaxxing.loadouts[name]` using the same

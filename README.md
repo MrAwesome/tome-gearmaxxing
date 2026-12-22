@@ -3,9 +3,10 @@
 A ToME 1.7.6 addon for temporarily maximizing one stat with carried gear, then
 reverting to the exact previous loadout.
 
-Current status: **implemented (P0–P7)**. Snapshot, Maximize (one stat), Revert,
-the metric dialog, and saved named loadouts work. Basic in-game verification
-passed for Snapshot → Maximize → Revert, including gear with equip requirements.
+Current status: **implemented (P0–P7 + one-click stat UI)**. Stat buttons with
+estimated totals, a 3-outfit snapshot stack, Revert, and saved named loadouts
+work. Basic in-game verification passed for Snapshot → Maximize → Revert,
+including gear with equip requirements.
 
 ## Files
 
@@ -19,14 +20,22 @@ passed for Snapshot → Maximize → Revert, including gear with equip requireme
 | `overload/mod/gearmaxxing/special.lua` | 1.7.6 conditional stat map |
 | `overload/mod/gearmaxxing/swap.lua` | Swap engine, validation, rollback, energy |
 | `overload/mod/gearmaxxing/actions.lua` | Snapshot/Maximize/Revert orchestration |
-| `overload/mod/dialogs/GearmaxxingDialog.lua` | Metric selector and action dialog |
+| `overload/mod/dialogs/GearmaxxingDialog.lua` | Stat buttons, snapshot stack, and saved-loadout dialog |
 
 ## Keybind
 
 `Ctrl+Shift+G` (`sym:_g:true:true:false:false`) opens the Gearmaxxing dialog.
-The dialog provides Snapshot, Maximize, Revert, Close, and saved named loadouts:
-type a name and Save Current, pick one from the dropdown, then Apply, Rename, or
-Delete. Only one dialog instance is kept open at a time.
+
+- Six stat buttons: `STR`, `DEX`, `CON`, `MAG`, `WIL`, `CUN` (no LCK), each with
+  `current -> estimated total` next to it.
+- Clicking a stat snapshots the current manual outfit if it is not already a
+  generated result, then maximizes that stat. Switching stats while still in a
+  generated outfit reuses the same baseline snapshot.
+- Snapshot stack holds up to 3 manual outfits: `Revert`/`Latest` restore the
+  latest, `Older`/`Oldest` restore older ones (restored entry moves to latest).
+- Saved loadouts: name box + `Save Current`, dropdown, `Apply`, `Rename`,
+  `Delete` (second click confirms overwrite/delete).
+- Only one dialog instance is kept open at a time.
 
 ## Local testing
 
