@@ -55,3 +55,9 @@ Headless core regression test (Lua 5.1, no game binary needed):
 ```sh
 lua5.1 tests/test_core.lua
 ```
+
+Headless dialog layout/click regression test (mocked engine UI):
+
+```sh
+lua5.1 tests/test_dialog_ui.lua
+```

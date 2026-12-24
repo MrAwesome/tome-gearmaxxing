@@ -119,8 +119,64 @@ local function item_word(count)
 	return count == 1 and "" or "s"
 end
 
+-- Lay out widgets left-to-right, wrapping to a new row when needed.  The
+-- engine's fixed pixel offsets do not adapt to font size or wrapped text.
+local function append_flow(ui_entries, widgets, left, top, max_width, hgap, vgap)
+	hgap = hgap or 8
+	vgap = vgap or 8
+	local rows = {}
+	local row
+	for _, widget in ipairs(widgets) do
+		local w, h = widget.w, widget.h
+		if not row or (#row.widgets > 0 and row.w + hgap + w > max_width) then
+			row = { widgets = {}, w = 0, h = 0 }
+			rows[#rows + 1] = row
+		end
+		if #row.widgets > 0 then row.w = row.w + hgap end
+		row.widgets[#row.widgets + 1] = widget
+		row.w = row.w + w
+		if h > row.h then row.h = h end
+	end
+	local y = top
+	for _, r in ipairs(rows) do
+		local x = left
+		for _, widget in ipairs(r.widgets) do
+			ui_entries[#ui_entries + 1] = {
+				left = x,
+				top = y + math.floor((r.h - widget.h) / 2),
+				ui = widget,
+			}
+			x = x + widget.w + hgap
+		end
+		y = y + r.h + vgap
+	end
+	return y - vgap
+end
+
+--- Prefer the topmost-drawn focusable widget for mouse events.  The stock
+-- Dialog scans front-to-back, so a background widget can steal clicks from a
+-- button drawn over it.
+function _M:mouseEvent(button, x, y, xrel, yrel, bx, by, event)
+	for i = #self.uis, 1, -1 do
+		local ui = self.uis[i]
+		if not ui.hidden and (ui.ui.can_focus or ui.ui.can_focus_mouse)
+			and bx >= ui.x and bx <= ui.x + ui.ui.w
+			and by >= ui.y and by <= ui.y + ui.ui.h then
+			self:setFocus(i, "mouse")
+			ui.ui.mouse:delegate(button, bx, by, xrel, yrel, bx, by, event)
+			return
+		end
+	end
+	self:no_focus()
+end
+
 function _M:init(game)
 	Dialog.init(self, Config.DIALOG_TITLE, 620, 420)
+
+	local content_left = 10
+	local content_w = self.iw - 20
+	local section_gap = 12
+	local row_gap = 8
 
 	self.saved_entries = {}
 	self.saved_name = nil
@@ -131,18 +187,14 @@ function _M:init(game)
 	self.history_entries = {}
 
 	self.c_help = Textzone.new{
-		width = self.iw - 20,
+		width = content_w,
 		auto_height = true,
-		text = "#GOLD##{bold}#Click a stat button to snapshot your current outfit if needed and maximize that stat.#{normal}#\nNumbers show current -> estimated total. Revert restores the latest snapshot; Older/Oldest restore earlier outfits.",
+		can_focus = false,
+		text = "#GOLD##{bold}#Click a stat button to snapshot your current outfit if needed and maximize that stat.#LAST##{normal}#\nNumbers show current -> estimated total. Revert restores the latest snapshot; Older/Oldest restore earlier outfits.",
 	}
 
 	self.stat_buttons = {}
-	local stat_uis = {}
 	for i, def in ipairs(Config.STAT_BUTTONS or {}) do
-		local column = (i - 1) % 3
-		local row = math.floor((i - 1) / 3)
-		local x = 10 + column * 200
-		local y = 52 + row * 36
 		local button = Button.new{
 			width = 78,
 			text = def.label,
@@ -160,13 +212,12 @@ function _M:init(game)
 			button = button,
 			estimate = estimate,
 		}
-		stat_uis[#stat_uis + 1] = { left = x, top = y, ui = button }
-		stat_uis[#stat_uis + 1] = { left = x + 88, top = y + 5, ui = estimate }
 	end
 
 	self.c_history_label = Textzone.new{
 		auto_width = true,
 		auto_height = true,
+		can_focus = false,
 		text = "#GOLD##{bold}#Outfits:#{normal}#",
 	}
 
@@ -176,7 +227,6 @@ function _M:init(game)
 	}
 
 	self.history_buttons = {}
-	local history_uis = {}
 	for i = 1, Config.STACK_SIZE or 3 do
 		local index = i
 		local button = Button.new{
@@ -185,23 +235,20 @@ function _M:init(game)
 			fct = function() self:doRestoreHistory(index) end,
 		}
 		self.history_buttons[i] = button
-		history_uis[#history_uis + 1] = {
-			left = 205 + (i - 1) * 120,
-			top = 122,
-			ui = button,
-		}
 	end
 
 	self.c_status = Textzone.new{
-		width = self.iw - 20,
-		height = 52,
+		width = content_w,
+		height = math.max(44, self.font_h * 3 + 4),
 		has_box = true,
+		can_focus = false,
 		text = "Pick a stat to maximize. Clicking a stat again while still in a generated outfit swaps from the same snapshot.",
 	}
 
 	self.c_saved_label = Textzone.new{
 		auto_width = true,
 		auto_height = true,
+		can_focus = false,
 		text = "#GOLD##{bold}#Saved loadouts:#{normal}#",
 	}
 
@@ -242,24 +289,86 @@ function _M:init(game)
 		fct = function() self:doClose() end,
 	}
 
-	local ui_entries = {
-		{ left = 10, top = 8, ui = self.c_help },
-		{ left = 10, top = 128, ui = self.c_history_label },
-		{ left = 96, top = 122, ui = self.c_revert },
+	local ui_entries = {}
+	local y = 8
+
+	-- Help text: auto_height means the next section starts below its actual
+	-- wrapped height instead of a hardcoded offset.
+	ui_entries[#ui_entries + 1] = { left = content_left, top = y, ui = self.c_help }
+	y = y + self.c_help.h + section_gap
+
+	-- Stat grid: measure real widget widths and let estimates reserve enough
+	-- room per column; fall back to fewer columns when fonts are large.
+	local stat_button_w, stat_button_h, estimate_h = 0, 0, 0
+	for _, entry in ipairs(self.stat_buttons) do
+		stat_button_w = math.max(stat_button_w, entry.button.w)
+		stat_button_h = math.max(stat_button_h, entry.button.h)
+		estimate_h = math.max(estimate_h, entry.estimate.h)
+	end
+	local estimate_reserve_w = 0
+	if self.font and self.font.size then
+		local ew, eh = self.font:size("* 9999 -> 9999")
+		estimate_reserve_w = ew or 0
+		estimate_h = math.max(estimate_h, eh or 0)
+	end
+	local col_gap = 10
+	local est_gap = 8
+	local col_count = math.min(3, math.max(1, #self.stat_buttons))
+	while col_count > 1 do
+		local col_w = math.floor((content_w - (col_count - 1) * col_gap) / col_count)
+		if col_w >= stat_button_w + est_gap + estimate_reserve_w then break end
+		col_count = col_count - 1
+	end
+	local stat_col_w = math.floor((content_w - (col_count - 1) * col_gap) / col_count)
+	local stat_row_h = math.max(stat_button_h, estimate_h)
+	local stat_rows = math.ceil(#self.stat_buttons / col_count)
+	for i, entry in ipairs(self.stat_buttons) do
+		local col = (i - 1) % col_count
+		local row = math.floor((i - 1) / col_count)
+		local cell_x = content_left + col * (stat_col_w + col_gap)
+		local cell_y = y + row * (stat_row_h + row_gap)
+		ui_entries[#ui_entries + 1] = { left = cell_x, top = cell_y, ui = entry.button }
+		local estimate_top = cell_y + math.max(0, math.floor((stat_button_h - entry.estimate.h) / 2))
+		ui_entries[#ui_entries + 1] = {
+			left = cell_x + stat_button_w + est_gap,
+			top = estimate_top,
+			ui = entry.estimate,
+		}
+	end
+	y = y + stat_rows * stat_row_h + (stat_rows - 1) * row_gap + section_gap
+
+	local outfit_widgets = { self.c_history_label, self.c_revert }
+	for _, button in ipairs(self.history_buttons) do
+		outfit_widgets[#outfit_widgets + 1] = button
+	end
+	y = append_flow(ui_entries, outfit_widgets, content_left, y, content_w, 8, 8) + section_gap
+
+	ui_entries[#ui_entries + 1] = { left = content_left, top = y, ui = self.c_status }
+	local status_bottom = y + self.c_status.h
+	if self.c_status.frame and self.c_status.frame.b2 then
+		status_bottom = status_bottom + self.c_status.frame.b2.h
+	end
+	y = status_bottom + section_gap
+
+	y = append_flow(ui_entries, { self.c_saved_label, self.c_saved }, content_left, y, content_w, 8, 6) + section_gap
+
+	ui_entries[#ui_entries + 1] = { left = content_left, top = y, ui = self.c_name }
+	y = y + self.c_name.h + section_gap
+
+	local action_widgets = {
+		self.c_save_loadout,
+		self.c_apply_loadout,
+		self.c_rename_loadout,
+		self.c_delete_loadout,
 	}
-	for _, entry in ipairs(stat_uis) do ui_entries[#ui_entries + 1] = entry end
-	for _, entry in ipairs(history_uis) do ui_entries[#ui_entries + 1] = entry end
-	ui_entries[#ui_entries + 1] = { left = 10, top = 162, ui = self.c_status }
-	ui_entries[#ui_entries + 1] = { left = 10, top = 226, ui = self.c_saved_label }
-	ui_entries[#ui_entries + 1] = { left = 140, top = 222, ui = self.c_saved }
-	ui_entries[#ui_entries + 1] = { left = 10, top = 252, ui = self.c_name }
-	ui_entries[#ui_entries + 1] = { left = 10, top = 286, ui = self.c_save_loadout }
-	ui_entries[#ui_entries + 1] = { left = 130, top = 286, ui = self.c_apply_loadout }
-	ui_entries[#ui_entries + 1] = { left = 215, top = 286, ui = self.c_rename_loadout }
-	ui_entries[#ui_entries + 1] = { left = 310, top = 286, ui = self.c_delete_loadout }
-	ui_entries[#ui_entries + 1] = { right = 10, bottom = 10, ui = self.c_close }
+	y = append_flow(ui_entries, action_widgets, content_left, y, content_w, 10, 8) + section_gap
+
+	ui_entries[#ui_entries + 1] = { right = content_left, top = y, ui = self.c_close }
+	local content_bottom = y + self.c_close.h
+	local needed_h = math.ceil(self.iy + content_bottom + 18)
+	self:resize(self.w, math.max(420, needed_h), true)
 	self:loadUI(ui_entries)
-	self:setupUI()
+	self:setupUI(false, false)
 
 	self.key:addBinds{
 		EXIT = function()
@@ -297,14 +406,18 @@ function _M:syncSavedDropdown()
 		local cl = self.c_saved.c_list
 		local sig = saved_signature(entries)
 		if sig ~= self.saved_sig then
-			self.c_saved.list = entries
-			cl.list = entries
+			local display = entries
+			if #display == 0 then
+				display = { { name = "(no saved loadouts)" } }
+			end
+			self.c_saved.list = display
+			cl.list = display
 			cl:generate()
 			self.saved_sig = sig
 		end
-		cl.sel = find_saved_index(entries, self.saved_name)
+		cl.sel = #entries > 0 and find_saved_index(entries, self.saved_name) or 1
 		local max_display = cl.max_display or #entries
-		if max_display > 0 then
+		if max_display > 0 and #entries > 0 then
 			if cl.sel < cl.scroll then
 				cl.scroll = cl.sel
 			elseif cl.sel >= cl.scroll + max_display then

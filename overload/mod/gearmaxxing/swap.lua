@@ -333,6 +333,7 @@ local function detach(actor, o)
 	if not inven_id then return nil, "item not found" end
 	local inven = actor:getInven(inven_id)
 	if inven and inven.worn then
+		if Loadout.is_protected_item(o) then return nil, "protected item cannot be removed" end
 		local removed = actor:takeoffObject(inven_id, item)
 		if not removed then return nil, "cannot take off" end
 		return removed
@@ -347,6 +348,9 @@ local function free_slot(actor, inven_id, index)
 	local inven = actor:getInven(inven_id)
 	local occupant = inven and inven[index]
 	if not occupant then return true end
+	if inven.worn and Loadout.is_protected_item(occupant) then
+		return nil, "protected item cannot be removed"
+	end
 	local removed = actor:takeoffObject(inven_id, index)
 	if not removed then return nil, "cannot take off slot occupant" end
 	if not add_to_main(actor, removed) then
@@ -452,6 +456,11 @@ local function score_item(actor, target, object, metric_id)
 end
 
 local function drop_worn_slot(actor, inven_id, index)
+	local inven = actor:getInven(inven_id)
+	local current = inven and inven[index]
+	if current and Loadout.is_protected_item(current) then
+		return nil, "protected item cannot be removed"
+	end
 	local removed = actor:takeoffObject(inven_id, index)
 	if not removed then return nil, "cannot take off" end
 	if not add_to_main(actor, removed) then
@@ -496,6 +505,10 @@ local function do_swap(actor, current, target, ctx)
 			local o = inven[index]
 			local want = slots and slots[index]
 			if o and o ~= want then
+				if Loadout.is_protected_item(o) then
+					log(("Gearmaxxing: %s cannot be removed; equipment unchanged."):format(item_name(o)))
+					return nil, "protected item"
+				end
 				local removed = actor:takeoffObject(entry.inven_id, index)
 				if not removed then
 					log(("Gearmaxxing: cannot take off %s; equipment unchanged."):format(item_name(o)))
@@ -524,36 +537,45 @@ local function do_swap(actor, current, target, ctx)
 		if not progress then break end
 	end
 
-	-- 4. Still-stuck items: retry, honour on_canwear, then force into the final
-	-- set.  PSIONIC_FOCUS always uses addObject (Telekinetic Grasp).
+	-- 4. Still-stuck items: retry, honour canWearObject/on_canwear, and never
+	-- force-place an item those gates reject.  PSIONIC_FOCUS always uses
+	-- addObject (Telekinetic Grasp), accepting weapons or gems only.
 	for _, slot in ipairs(slots) do
 		local inven, want = slot.inven, slot.want
 		if inven[slot.index] ~= want then
 			if inven.name == "PSIONIC_FOCUS" then
-				local ok, err = force_place(actor, want, slot.inven_id, slot.index)
-				if not ok then
-					log(("Gearmaxxing: could not place %s in your psionic focus (%s)."):format(
-						item_name(want), tostring(err)))
-					if ctx.strict then return nil, "cannot place psionic focus item" end
+				if Loadout.fits_slot(actor, want, inven) then
+					local ok, err = force_place(actor, want, slot.inven_id, slot.index)
+					if not ok then
+						log(("Gearmaxxing: could not place %s in your psionic focus (%s)."):format(
+							item_name(want), tostring(err)))
+						if ctx.strict then return nil, "cannot place psionic focus item" end
+					end
+				else
+					log(("Gearmaxxing: %s cannot be placed in your psionic focus (weapon or gem only)."):format(
+						item_name(want)))
 				end
 			else
-				local wearable = true
+				local can, reason = true, nil
 				if actor.canWearObject then
-					wearable = actor:canWearObject(want, inven.name) and true or false
-				end
-				local equipped = false
-				if wearable then
-					equipped = try_wear(actor, want, slot.inven_id, slot.index) and true or false
-				end
-				if not equipped then
-					local refused = want.check and want:check("on_canwear", actor, inven)
-					if refused then
-						log(("Gearmaxxing: %s refuses to be worn; left in your inventory."):format(
-							item_name(want)))
-						if ctx.strict then return nil, "on_canwear refused" end
+					local called, ok, err = pcall(actor.canWearObject, actor, want, inven.name)
+					if not called then
+						can, reason = false, "error: " .. tostring(ok)
 					else
-						local ok, err = force_place(actor, want, slot.inven_id, slot.index)
-						if not ok then
+						can, reason = ok and true or false, err
+					end
+				end
+				if not can then
+					log(("Gearmaxxing: %s cannot be equipped (%s); left in your inventory."):format(
+						item_name(want), tostring(reason or "cannot wear")))
+				else
+					local equipped, err = try_wear(actor, want, slot.inven_id, slot.index)
+					if not equipped then
+						local refused = want.check and want:check("on_canwear", actor, inven)
+						if refused then
+							log(("Gearmaxxing: %s refuses to be worn; left in your inventory."):format(
+								item_name(want)))
+						else
 							log(("Gearmaxxing: could not equip %s (%s)."):format(
 								item_name(want), tostring(err)))
 							if ctx.strict then return nil, "cannot equip target item" end
@@ -630,29 +652,38 @@ local function do_swap(actor, current, target, ctx)
 			local wanted = target_objects[entry.inven_id] or {}
 			for index = #inven, 1, -1 do
 				local o = inven[index]
-				if o and wanted[o] then
-					local ok = true
+				if o and wanted[o] and not Loadout.is_protected_item(o) then
+					local ok, reason = true, nil
 					if actor.canWearObject then
-						ok = actor:canWearObject(o, inven.name) and true or false
+						local called, res, rsn = pcall(actor.canWearObject, actor, o, inven.name)
+						if not called then
+							ok, reason = false, "error: " .. tostring(res)
+						else
+							ok, reason = res and true or false, rsn
+						end
 					end
-					local refused = o.check and o:check("on_canwear", actor, inven)
+					local refused = false
+					if ok and o.check then
+						local called, res = pcall(o.check, o, "on_canwear", actor, inven)
+						refused = (not called) or (res and true or false)
+					end
 					if not ok or refused then
+						local why = (not ok) and tostring(reason or "cannot wear") or "on_canwear refused"
 						local removed, err = drop_worn_slot(actor, entry.inven_id, index)
 						if not removed then
 							log(("Gearmaxxing: cannot remove invalid item %s (%s)."):format(
 								item_name(o), tostring(err)))
 							return nil, "invalid item could not be removed"
 						end
-						dropped[#dropped + 1] = item_name(o)
+						dropped[#dropped + 1] = ("%s (%s)"):format(item_name(o), why)
 					end
 				end
 			end
 		end
 	end
 	if #dropped > 0 then
-		log(("Gearmaxxing: %s do%s not fit your current stats; left in your inventory."):format(
-			table.concat(dropped, ", "), #dropped == 1 and "es" or ""))
-		if ctx.strict then return nil, "invalid target items" end
+		log(("Gearmaxxing: %s could not be equipped; left in your inventory."):format(
+			table.concat(dropped, ", ")))
 	end
 
 	-- 6. Storage fill.  No requirement check, no onWear (QS slots are not worn).
@@ -802,6 +833,22 @@ function Swap.swap(actor, target, opts)
 	if same_loadout(actor, current, wanted) then
 		apply_weapon_set(actor, wanted)
 		return true
+	end
+
+	-- Worn Bikini/Mankini must never be taken off by Gearmaxxing.
+	for inven_id, slots in pairs(actor.inven or {}) do
+		if type(inven_id) == "number" and slots and slots.worn then
+			for index, o in ipairs(slots) do
+				if o and Loadout.is_protected_item(o) then
+					local want_slots = wanted[inven_id]
+					if not (want_slots and want_slots[index] == o) then
+						log(("Gearmaxxing: %s cannot be removed; equipment unchanged."):format(
+							item_name(o)))
+						return nil, "protected item"
+					end
+				end
+			end
+		end
 	end
 
 	-- Cheap capacity guard before touching anything.  At the peak of the
